@@ -243,7 +243,7 @@ test("non-retryable mapped provider errors do not trigger fallback", async () =>
   expect(await ctx.storage.get(cooldownKey(ORIGINAL))).toBeUndefined();
 });
 
-test("setup registers hooks, subscribes to deletions only and cleans up", async () => {
+test("setup registers hooks and the reset command, subscribes to needed events and cleans up", async () => {
   const ctx = createContext({}, modelRef(ORIGINAL));
   const router = createMappedFallbackRouter(ctx, {
     mappings: { [ORIGINAL]: FALLBACK },
@@ -253,13 +253,130 @@ test("setup registers hooks, subscribes to deletions only and cleans up", async 
 
   expect(ctx.hooks.prompt).toHaveLength(1);
   expect(ctx.hooks.retry).toHaveLength(1);
+  expect(ctx.commands.map((command) => command.name)).toEqual(["fallback-reset"]);
   expect(ctx.subscribeCalls).toBe(1);
-  expect(ctx.subscribeTypes).toEqual(["session.deleted"]);
+  expect(ctx.subscribeTypes).toEqual([
+    "session.deleted",
+    "session.step.started",
+    "session.step.ended",
+    "session.step.failed",
+  ]);
 
   await ctx.pushEvent({ type: "session.deleted", data: { sessionID: "session-1" } });
   await cleanup();
 
-  expect(ctx.disposed).toEqual(["prompt", "retry"]);
+  expect(ctx.disposed).toEqual(["prompt", "retry", "command"]);
+});
+
+test("cooldown ends at the provider's reported reset when that is sooner", async () => {
+  const now = Date.now();
+  const ctx = createContext({}, modelRef(ORIGINAL));
+  const router = createMappedFallbackRouter(ctx, {
+    mappings: { [ORIGINAL]: FALLBACK },
+    notify_on_fallback: false,
+  });
+
+  await router.retry(
+    retryEvent(ORIGINAL, {
+      status: 429,
+      type: "rate-limit",
+      message: "Claude subscription rate limit reached. Resets in ~12 minutes.",
+    }),
+  );
+
+  expect(await ctx.storage.get(cooldownKey(ORIGINAL))).toMatchObject({
+    cooldownUntil: now + 12 * 60_000,
+  });
+});
+
+test("re-selecting the original during a cooldown probes it at most once per interval", async () => {
+  const now = Date.now();
+  const ctx = createContext(
+    { [cooldownKey(ORIGINAL)]: cooldown(now - 60_000, now + 3_000_000) },
+    modelRef(ORIGINAL),
+  );
+  const router = createMappedFallbackRouter(ctx, {
+    mappings: { [ORIGINAL]: FALLBACK },
+    notify_on_fallback: false,
+  });
+
+  await router.prompt(promptEvent("session-1"));
+  expect(ctx.session.switchModel).not.toHaveBeenCalled();
+
+  await router.prompt(promptEvent("session-1"));
+  expect(ctx.session.switchModel).toHaveBeenCalledWith({
+    sessionID: "session-1",
+    model: modelRef(FALLBACK),
+  });
+});
+
+test("a completed step on a cooling-down original clears its cooldown", async () => {
+  const now = Date.now();
+  const ctx = createContext(
+    { [cooldownKey(ORIGINAL)]: cooldown(now - 60_000, now + 3_000_000) },
+    modelRef(ORIGINAL),
+  );
+  const router = createMappedFallbackRouter(ctx, {
+    mappings: { [ORIGINAL]: FALLBACK },
+  });
+
+  await router.event({
+    type: "session.step.started",
+    data: { sessionID: "session-1", assistantMessageID: "msg-2", model: modelRef(ORIGINAL) },
+  });
+  await router.event({
+    type: "session.step.ended",
+    data: { sessionID: "session-1", assistantMessageID: "msg-2", tokens: { output: 12 } },
+  });
+
+  expect(await ctx.storage.get(cooldownKey(ORIGINAL))).toBeUndefined();
+  expect(ctx.warnings()).toEqual([
+    { title: "Model Recovered", message: `${ORIGINAL} answered again; cooldown cleared` },
+  ]);
+});
+
+test("a failed step on a cooling-down original keeps its cooldown", async () => {
+  const now = Date.now();
+  const existing = cooldown(now - 60_000, now + 3_000_000);
+  const ctx = createContext({ [cooldownKey(ORIGINAL)]: existing }, modelRef(ORIGINAL));
+  const router = createMappedFallbackRouter(ctx, {
+    mappings: { [ORIGINAL]: FALLBACK },
+  });
+
+  await router.event({
+    type: "session.step.started",
+    data: { sessionID: "session-1", assistantMessageID: "msg-2", model: modelRef(ORIGINAL) },
+  });
+  await router.event({
+    type: "session.step.failed",
+    data: { sessionID: "session-1", assistantMessageID: "msg-2", error: { type: "rate-limit" } },
+  });
+  await router.event({
+    type: "session.step.ended",
+    data: { sessionID: "session-1", assistantMessageID: "msg-2", tokens: { output: 12 } },
+  });
+
+  expect(await ctx.storage.get(cooldownKey(ORIGINAL))).toEqual(existing);
+});
+
+test("fallback-reset clears cooldowns and moves the session back to the original", async () => {
+  const now = Date.now();
+  const ctx = createContext(
+    { [cooldownKey(ORIGINAL)]: cooldown(now - 1_000, now + 3_000_000) },
+    modelRef(FALLBACK),
+  );
+  const router = createMappedFallbackRouter(ctx, {
+    mappings: { [ORIGINAL]: FALLBACK },
+    notify_on_fallback: false,
+  });
+
+  await router.reset("session-1");
+
+  expect(await ctx.storage.get(cooldownKey(ORIGINAL))).toBeUndefined();
+  expect(ctx.session.switchModel).toHaveBeenCalledWith({
+    sessionID: "session-1",
+    model: modelRef(ORIGINAL),
+  });
 });
 
 function promptEvent(sessionID) {
@@ -300,6 +417,17 @@ function createContext(initial = {}, sessionModel = modelRef(ORIGINAL)) {
   const ctx = {
     hooks,
     disposed,
+    commands: [],
+    command: {
+      async transform(callback) {
+        callback({ add: (definition) => ctx.commands.push(definition) });
+        return {
+          async dispose() {
+            disposed.push("command");
+          },
+        };
+      },
+    },
     subscribeCalls: 0,
     subscribeTypes: undefined,
     sessionModel,
