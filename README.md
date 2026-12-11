@@ -129,9 +129,23 @@ failure again.
 All sessions are routed straight to the fallback while the original model is
 cooling down.
 
+If the failure reports when the limit resets (a `retryAfterMs` field, a
+`resetsAt` timestamp, or a message such as "Resets in ~15 minutes"), the
+cooldown ends at that time when it is sooner than `cooldown_seconds`.
+
 ### Recovery
 
 When the cooldown expires, mapped requests switch back to the original model.
+
+A limit can also reset early, for example when a subscription's usage is reset
+instantly. To pick that up without waiting out the cooldown:
+
+- Select the original model again. During a cooldown the plugin lets one
+  request through to it at most every 30 seconds. If the request fails again it
+  is retried on the fallback right away. If it succeeds, the cooldown is
+  cleared for every session.
+- Run `/fallback-reset` to clear all cooldowns and move the current session
+  back to its original model.
 
 ### Exhausted fallback
 
