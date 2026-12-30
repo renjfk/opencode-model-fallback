@@ -5,6 +5,10 @@
 
 # opencode-model-fallback
 
+> [!WARNING]
+> **Archived:** This repository is archived and no longer maintained. Existing
+> releases remain available on npm, and forks are welcome under the MIT license.
+
 Mapped model fallback router for [OpenCode](https://opencode.ai/).
 
 There are situations where you may want to use the quota that comes with a
