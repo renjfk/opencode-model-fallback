@@ -6,7 +6,8 @@
 # opencode-model-fallback
 
 > [!WARNING]
-> **Archived:** This repository is archived and no longer maintained. Existing
+> **Archived:** I stopped using the OpenCode TUI and migrated to OpenCode
+> Desktop, so this repository is archived and no longer maintained. Existing
 > releases remain available on npm, and forks are welcome under the MIT license.
 
 Mapped model fallback router for [OpenCode](https://opencode.ai/).
